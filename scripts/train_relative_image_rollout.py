@@ -1025,7 +1025,8 @@ def main() -> None:
     if args.from_scratch:
         if not token_mode or int(options.get("alignment_steps", 0)) != 0:
             raise ValueError("from-scratch requires token_conditioning and alignment_steps=0")
-        config["model"].update(refine_depth=int(options.get("refine_depth", 3)), condition_dim=64)
+        config["model"].update(refine_depth=int(options.get("refine_depth", 3)),
+                               condition_dim=int(options.get("ms_token_dim", 64)))
         if "refine_gate_init" in options:
             config["model"]["refine_gate_init"] = float(options["refine_gate_init"])
         cloud, encoder, audit = build_fresh_token_relative_models(
@@ -1203,7 +1204,8 @@ def main() -> None:
                     for index, block in enumerate(cloud.refine_blocks) if block.attention_gate is not None],
                 "smoke_test": args.smoke_test,
                 "stress_long_ms": args.stress_long_ms,
-                "actual_condition_dim": 64 if token_mode else config["model"]["condition_dim"],
+                "actual_condition_dim": (cloud.condition_blocks[0].attention.kdim
+                                         if token_mode else config["model"]["condition_dim"]),
                 "condition_attention": "ordinary-token-cross" if token_mode else "plane-CvT",
                 "effective_global_batch": batch_size * world * accumulation,
                 "training_level_probabilities": (None if level_probabilities is None else

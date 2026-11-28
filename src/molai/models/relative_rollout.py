@@ -432,7 +432,12 @@ def configure_conditional_gaussian_tokens(
         if cloud.random_token_controller is not None:
             raise ValueError("a Gaussian-token checkpoint cannot disable its controller")
         return {"conditional_gaussian_tokens": False}
+    ms_dim = int(cloud.condition_blocks[0].attention.kdim)
+    if int(options.get("gaussian_ms_dim", ms_dim)) != ms_dim:
+        raise ValueError("Gaussian controller MS width must match the condition token width")
     if cloud.random_token_controller is not None:
+        if cloud.random_token_controller.ms_projection.in_features != ms_dim:
+            raise ValueError("restored Gaussian controller has the wrong MS width")
         return {
             "conditional_gaussian_tokens": True,
             "gaussian_controller": "restored",
@@ -456,7 +461,7 @@ def configure_conditional_gaussian_tokens(
     cloud.noise_attention = attention
     cloud.random_token_controller = ConditionalGaussianTokenController(
         image_dim=cloud.dim,
-        ms_dim=int(options.get("gaussian_ms_dim", 64)),
+        ms_dim=ms_dim,
         token_dim=cloud.noise_token_dim,
         heads=int(options.get("gaussian_controller_heads", old_attention.heads)),
         image_grid_size=int(options.get("gaussian_image_grid_size", 32)),
@@ -519,7 +524,12 @@ def build_fresh_token_relative_models(config: dict, metadata_dim: int, *, gradie
     options["dim"] = options.pop("fullres_dim")
     if "cvt_output_sizes" in options:
         options["cvt_grid_sizes"] = options.pop("cvt_output_sizes")
-    options.update(condition_dim=64, gradient_checkpointing=gradient_checkpointing)
+    rollout_options = config.get("relative_image_rollout", {})
+    ms_dim = int(rollout_options.get("ms_token_dim", 64))
+    ms_heads = int(rollout_options.get("ms_heads", 4))
+    if ms_heads < 1 or ms_dim < 4 or ms_dim % ms_heads:
+        raise ValueError("MS token width must be positive and divisible by MS heads")
+    options.update(condition_dim=ms_dim, gradient_checkpointing=gradient_checkpointing)
     cloud = TokenConditionRelativeCloud(**options)
     # Preserve the historical relative architecture, not the newer GLU variant.
     cloud.noise_attention = ScalarGatedRandomMemoryAttention(
@@ -528,7 +538,7 @@ def build_fresh_token_relative_models(config: dict, metadata_dim: int, *, gradie
     )
     del cloud.condition_plane
     cloud.condition_blocks = nn.ModuleList([
-        TokenCrossBlock2d(cloud.dim, 64, int(options["heads"]),
+        TokenCrossBlock2d(cloud.dim, ms_dim, int(options["heads"]),
                           float(options["ffn_ratio"]), float(options["condition_gate_init"]))
         for _ in range(int(options["condition_cross_depth"]))
     ])
@@ -538,13 +548,14 @@ def build_fresh_token_relative_models(config: dict, metadata_dim: int, *, gradie
     level_audit = configure_relative_level_conditioning(cloud, config.get("relative_image_rollout", {}))
     cloud.readout.requires_grad_(False)
     spectrum = dict(config["spectrum_encoder"])
-    spectrum.update(heads=4, peak_conv_stages=2, spectrum_layers=2)
+    spectrum.update(heads=ms_heads, peak_conv_stages=2, spectrum_layers=2)
     encoder = SpectrumTokenEncoder(
-        metadata_dim=metadata_dim, dim=64,
+        metadata_dim=metadata_dim, dim=ms_dim,
         peak_chunk_size=int(config["training"].get("peak_chunk_size", 256)), **spectrum,
     )
     return cloud, encoder, {
-        "mode": "scratch-64d-ms-tokens-ordinary-cross-attention",
+        "mode": f"scratch-{ms_dim}d-ms-tokens-ordinary-cross-attention",
+        "ms_token_dim": ms_dim,
         "initialization": "random", "loaded_parameter_tensors": 0,
         "random_attention": "conditional-gaussian" if gaussian_audit["conditional_gaussian_tokens"]
         else "historical-scalar-gate",
